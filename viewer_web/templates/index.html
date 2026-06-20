@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>File Atlas</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <span id="cat-title">File Atlas</span>
+  <div class="breadcrumb" id="breadcrumb"></div>
+  <div class="hdr-controls">
+    <input type="search" id="search-input"
+           placeholder="Search by name or SHA-256…" autocomplete="off" spellcheck="false">
+    <span class="search-hint">click result to reveal location</span>
+    <button class="btn btn-clear" onclick="clearSearch()">Clear</button>
+    <button class="btn btn-help"  onclick="toggleHelp()" title="Keyboard shortcuts">?</button>
+  </div>
+</header>
+
+<main>
+  <div class="list-panel" id="list-panel">
+    <div class="sort-hdr" id="sort-hdr">
+      <span class="sh-icon"></span>
+      <button class="sh-btn sh-name active" data-col="name">
+        Name <span class="sort-arr" id="arr-name">↑</span>
+      </button>
+      <button class="sh-btn sh-size" data-col="size">
+        Size <span class="sort-arr" id="arr-size"></span>
+      </button>
+      <button class="sh-btn sh-mtime" data-col="mtime">
+        Modified <span class="sort-arr" id="arr-mtime"></span>
+      </button>
+    </div>
+    <div class="filter-bar" id="filter-bar">
+      <span class="fb-label">Filters</span>
+      <span class="fb-group"><span class="fb-lbl">Min</span>
+        <input class="fb-input" id="f-min" placeholder="e.g. 1MB" title="Minimum file size (e.g. 100KB, 5MB)">
+      </span>
+      <span class="fb-group"><span class="fb-lbl">Max</span>
+        <input class="fb-input" id="f-max" placeholder="e.g. 1GB" title="Maximum file size">
+      </span>
+      <span class="fb-group"><span class="fb-lbl">Ext</span>
+        <input class="fb-input fb-wide" id="f-ext" placeholder=".py .js" title="Extensions (space or comma separated)">
+      </span>
+      <span class="fb-group"><span class="fb-lbl">From</span>
+        <input class="fb-input fb-date" id="f-from" type="date" title="Modified from (inclusive)">
+      </span>
+      <span class="fb-group"><span class="fb-lbl">To</span>
+        <input class="fb-input fb-date" id="f-to" type="date" title="Modified to (inclusive)">
+      </span>
+      <button class="fb-clear" onclick="clearFilters()">Clear filters</button>
+      <span class="fb-active" id="fb-active" style="display:none">● filters active</span>
+    </div>
+    <ul class="flist" id="flist"></ul>
+    <div class="loading-row" id="loading" style="display:none">Loading…</div>
+    <div class="sentinel"   id="sentinel"></div>
+    <div class="empty-state" id="empty" style="display:none">
+      <div class="em-icon">🔍</div><p>No results found.</p>
+    </div>
+  </div>
+
+  <div class="detail-panel" id="detail-panel">
+    <div class="dp-hdr">
+      <h3>Details</h3>
+      <button class="btn-close-dp" onclick="closeDetail()">✕</button>
+    </div>
+    <div class="dp-body" id="dp-body">
+      <div class="dp-placeholder"><div class="dp-icon">📋</div>
+        <p>Select a file to view details.</p></div>
+    </div>
+  </div>
+</main>
+
+<div class="key-hint">
+  <span><kbd class="kbd">/</kbd> search</span>
+  <span><kbd class="kbd">Esc</kbd> clear / close</span>
+  <span><kbd class="kbd">⌫</kbd> go up</span>
+  <span><kbd class="kbd">?</kbd> shortcuts</span>
+</div>
+
+<!-- Help modal -->
+<div class="modal-bg" id="help-modal" style="display:none" onclick="if(event.target===this)closeHelp()">
+  <div class="modal-box">
+    <h2>File Atlas — Help</h2>
+
+    <div class="sh-section">Keyboard shortcuts</div>
+    <table class="shortcut-table">
+      <tr><td>/</td><td>Focus search box</td></tr>
+      <tr><td>Esc</td><td>Clear search · close details panel</td></tr>
+      <tr><td>⌫ Backspace</td><td>Go up one directory level</td></tr>
+      <tr><td>← Arrow Left</td><td>Go up one directory level</td></tr>
+      <tr><td>?</td><td>Toggle this help panel</td></tr>
+    </table>
+
+    <div class="sh-section">Search</div>
+    <table class="shortcut-table">
+      <tr><td>name</td><td>Partial filename match — finds files containing your text</td></tr>
+      <tr><td>SHA-256</td><td>Partial hash match — paste a full or partial hash</td></tr>
+      <tr><td>click result</td><td>Exits search and reveals the item in its directory</td></tr>
+    </table>
+
+    <div class="sh-section">Filters</div>
+    <table class="shortcut-table">
+      <tr><td>Min / Max</td><td>Size range — e.g. <code>1MB</code>, <code>500KB</code>, <code>2GB</code></td></tr>
+      <tr><td>Ext</td><td>Extensions — e.g. <code>.py .js</code> or <code>py,js</code></td></tr>
+      <tr><td>From / To</td><td>Date range — e.g. <code>2024-01-01</code></td></tr>
+    </table>
+
+    <div class="sh-section">Multiple catalogues</div>
+    <table class="shortcut-table">
+      <tr><td>CLI</td><td><code>python viewer_web.py a.db b.db c.db</code></td></tr>
+      <tr><td>Home ⌂</td><td>Returns to the view showing all catalogue roots</td></tr>
+      <tr><td>Search</td><td>Queries all open catalogues simultaneously</td></tr>
+    </table>
+
+    <button class="btn btn-clear modal-close" onclick="closeHelp()">Close</button>
+  </div>
+</div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

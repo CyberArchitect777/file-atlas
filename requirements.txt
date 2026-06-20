@@ -1,0 +1,5 @@
+flask>=2.3
+py7zr>=0.20
+rarfile>=4.1
+# rarfile also requires the 'unrar' or 'bsdtar' system binary for some RAR
+# versions, but basic listing of most RAR archives works without it.
