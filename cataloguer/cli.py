@@ -304,7 +304,7 @@ def prescan(root: Path) -> tuple[int, int]:
                             total += entry.stat(follow_symlinks=False).st_size
                         except OSError:
                             pass
-        except PermissionError:
+        except (PermissionError, FileNotFoundError):
             pass
     print(f'  Found {count:,} files  ({_fmt_size(total)})\n')
     return count, total
@@ -349,7 +349,8 @@ def update_catalogue(conn, root: Path) -> tuple[int, int, int]:
                     it,
                     key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
                 )
-        except PermissionError:
+        except (PermissionError, FileNotFoundError):
+            print(f'  [skip] not available (cloud-only?): {dirpath}', file=sys.stderr)
             return
 
         for entry in entries:
@@ -456,7 +457,8 @@ def catalogue(conn, root: Path, total_files: int, total_size: int) -> int:
                     it,
                     key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
                 )
-        except PermissionError:
+        except (PermissionError, FileNotFoundError):
+            print(f'  [skip] not available (cloud-only?): {dirpath}', file=sys.stderr)
             return
 
         for entry in entries:
