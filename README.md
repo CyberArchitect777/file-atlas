@@ -4,7 +4,9 @@
 
 ## Introduction
 
-File-Atlas is a program to catalogue a source directory recursively and store information on all files and directories within. It has the added ability to store the content of compress files and keep the hash values of every file. The created catalogues can then be viewed without access to the original source data. This is useful to access metadata on files and directories on storage devices that may not be locally available for access.
+File-Atlas is a program to catalogue a source directory recursively and store information on all files and directories within. It has the added ability to store the contents of compressed files and keep the hash values of every file. The created catalogues can then be viewed without access to the original source data. This is useful to access metadata on files and directories on storage devices that may not be locally available.
+
+A catalogue is a single self-contained SQLite `.db` file. Once built it is completely portable — copy it anywhere and browse it with either viewer.
 
 ## Running The Application
 
@@ -14,21 +16,79 @@ File-Atlas requires Python 3.10 or later. Install the dependencies first:
 pip install -r requirements.txt
 ```
 
-`py7zr` and `rarfile` are optional — they add support for cataloguing the contents of `.7z` and `.rar` archives. If they aren't installed, those archive types are skipped with a warning. `flask` is required only for the web viewer.
+`flask` is required for the web viewer. `py7zr` and `rarfile` are optional — they add support for cataloguing the contents of `.7z` and `.rar` archives, and if they aren't installed those archive types are skipped with a warning. `rarfile` additionally needs the `unrar` or `bsdtar` system binary for some RAR versions, though basic listing of most RAR archives works without it.
 
-There are three separate applications which are run directly from the project root:
+There are three separate applications which are run directly from the project root.
 
-`python catalogue.py output.db /path/to/scan` — builds a new SQLite catalogue of a directory. Add `--update` to incrementally refresh an existing catalogue instead of rebuilding it from scratch.
+### 1. Building a catalogue
 
-`python viewer_tk.py [catalogue.db ...]` — opens the Tkinter desktop viewer. One or more catalogue files can be passed on the command line, or opened later via File -> Open/Add.
+```
+python catalogue.py output.db /path/to/scan
+```
 
-`python viewer_web.py catalogue.db [db2.db ...] [--port 9000] [--no-browser]` — starts a local web server and opens the web viewer in your browser unless --no-browser is specified.
+This walks the source recursively, recording name, path, size, modification time and a SHA-256 hash for every file, then builds a full-text search index over the names.
+
+```
+python catalogue.py output.db --update
+```
+
+`--update` refreshes an existing catalogue incrementally instead of rebuilding it from scratch: only entries whose modification time has changed are re-hashed, new files are added, and files that have disappeared are removed. The scan root is remembered inside the catalogue, so the path can be omitted; pass one to override it.
+
+Directories that cannot be read — typically cloud-backed folders whose contents are not present locally — are reported and skipped rather than aborting the scan. Pressing Ctrl+C at any point commits what has been catalogued so far.
+
+### 2. Web viewer (primary)
+
+```
+python viewer_web.py catalogue.db [db2.db ...]
+```
+
+Starts a local Flask server on `http://127.0.0.1:8080` and opens it in your browser. This is the most used of the two viewers and the one to reach for by default.
+
+- `--port 9000` — listen on a different port (default `8080`).
+- `--host 0.0.0.0` — bind to another interface. The default `127.0.0.1` accepts connections from the local machine only; the server has no authentication of any kind, so only widen this on a network you trust.
+- `--no-browser` — start the server without opening a browser window.
+
+### 3. Tkinter desktop viewer
+
+```
+python viewer_tk.py [catalogue.db ...]
+```
+
+A native desktop viewer with no dependencies beyond the standard library, useful where a browser or Flask isn't available. Catalogues can be passed on the command line or opened later via File → Open/Add, and recently opened catalogues are remembered. 
+
+Keyboard shortcuts: `/` focuses the search box, `Escape` clears the search, `Backspace` collapses a node or moves to the parent, and `Ctrl+O` opens a catalogue.
+
+## Viewer Features
+
+Both viewers read the same catalogue format and share the same query engine, so the following work identically in each:
+
+- **Multiple catalogues at once.** Any number of `.db` files can be loaded together. Their roots appear side by side and searches run across all of them, which makes it practical to keep one catalogue per drive and still search the whole collection in one go.
+- **Search by name or by SHA-256.** Paste a hash into the search box to locate every copy of that exact file across every loaded catalogue — a quick way to find duplicates or confirm a backup really holds what you think it does. Name searches use the SQLite FTS5 index where available and fall back to a plain substring match otherwise.
+- **Filters.** Minimum and maximum file size (`100KB`, `5MB`, `1GB`), a list of extensions, and a modified-date range.
+- **Sorting** by name, size or modification time, with directories kept first.
+- **Archive contents are browsable inline.** Files inside a catalogued archive appear as an ordinary subtree beneath it.
+- **Full detail for any entry**, including its original full path and SHA-256.
 
 ## Technical
 
 ### Program engineering
 
 This program is built using Python 3 and is cross-platform with Windows and Linux at a minimum. SQLite3 is used as the catalogue storage format with Flask as the platform for the web application.
+
+The code is organised as a shared core with three front ends:
+
+- `core/` — the catalogue schema, archive-extension detection, size/date formatting, and the shared SQL sort/filter/search helpers.
+- `cataloguer/` — the scanner and incremental updater, launched by `catalogue.py`.
+- `viewer_web/` — the Flask application, its JSON API and front end, launched by `viewer_web.py`.
+- `viewer_tk/` — the Tkinter application, launched by `viewer_tk.py`.
+
+### Archive support
+
+`.zip`, `.tar`, `.tar.gz` / `.tgz`, `.tar.bz2` / `.tbz2`, `.gz` and `.bz2` are catalogued using the standard library alone. `.7z` requires `py7zr` and `.rar` requires `rarfile`. Archives are indexed by reading their central directory or header metadata, so the contents are recorded without extracting anything.
+
+## Licence
+
+File-Atlas is free software, licensed under the GNU General Public License version 3 or later. See the `LICENSE` file for the full text.
 
 ## Credits
 
