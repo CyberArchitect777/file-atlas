@@ -7,7 +7,9 @@ const state = {
   parentId:    null,    // null = virtual home  |  "dbidx:eid" = specific dir
   offset:      0,
   hasMore:     true,
-  loading:     false,
+  gen:         0,       // bumped by clearList(); a page fetched for an older list is dropped
+  loadingGen:  null,    // gen of the page currently being fetched, if any
+  loadingP:    null,    // promise for that fetch, so concurrent callers can wait on it
   isSearch:    false,
   searchQuery: '',
   sortCol:     'name',
@@ -28,20 +30,46 @@ async function init() {
   document.getElementById('cat-title').textContent = title;
   document.title = title;
 
+  // ?dir= is the folder being browsed; ?q= means a search is open
+  // (with ?dir= as the folder to return to when it's cleared).
   const params = new URLSearchParams(location.search);
-  const dirParam = params.get('dir');
-  const initialId = dirParam || null;
-  await navigateTo(initialId, false);
-  history.replaceState(histState(), '', dirParam ? `?dir=${enc(dirParam)}` : '?');
+  const dirParam = params.get('dir') || null;
+  const q = (params.get('q') || '').trim();
+  if (q) {
+    state.parentId = dirParam;
+    document.getElementById('search-input').value = q;
+    await doSearch(q, {history: 'none'});
+  } else if (history.state && history.state.revealId) {
+    await showInFolder(dirParam, history.state.revealId, 'none');
+  } else {
+    await navigateTo(dirParam, 'none');
+  }
+  // On a reload the entry keeps its earlier history.state; preserve its extra
+  // fields (fromBrowse, lastId, loaded) while refreshing the rest.
+  history.replaceState({...(history.state || {}), ...histState()}, '', pageUrl());
 }
 
 // ── Navigation ──────────────────────────────────────────────
 
+// Each browse location and each search is its own history entry, so Back
+// from a revealed search result returns to the search.
 function histState() {
-  return {parentId: state.parentId, sortCol: state.sortCol, sortDir: state.sortDir};
+  const h = {parentId: state.parentId, sortCol: state.sortCol, sortDir: state.sortDir};
+  if (state.isSearch) h.search = state.searchQuery;
+  return h;
 }
 
-async function navigateTo(parentId, push = true) {
+function pageUrl() {
+  const p = new URLSearchParams();
+  if (state.isSearch) p.set('q', state.searchQuery);
+  if (state.parentId) p.set('dir', state.parentId);
+  const s = p.toString();
+  return s ? `?${s}` : '?';
+}
+
+// mode: 'push' adds a history entry, 'replace' rewrites the current one,
+// 'none' leaves history alone (used when restoring from history).
+async function navigateTo(parentId, mode = 'push') {
   state.parentId    = parentId;
   state.offset      = 0;
   state.hasMore     = true;
@@ -49,20 +77,30 @@ async function navigateTo(parentId, push = true) {
   state.searchQuery = '';
   state.revealId    = null;
   clearList();
+  document.getElementById('search-input').value = '';
   await updateBreadcrumb(parentId);
-  if (push) {
-    const u = parentId ? `?dir=${enc(parentId)}` : '?';
-    history.pushState(histState(), '', u);
-  }
+  if (mode === 'push')         history.pushState(histState(), '', pageUrl());
+  else if (mode === 'replace') history.replaceState(histState(), '', pageUrl());
   await loadMore();
 }
 
 window.addEventListener('popstate', e => {
-  if (e.state) {
-    state.sortCol = e.state.sortCol || 'name';
-    state.sortDir = e.state.sortDir || 'asc';
-    updateSortUI();
-    navigateTo(e.state.parentId, false);
+  const h = e.state;
+  if (!h) return;
+  clearTimeout(_searchTimer);
+  state.sortCol = h.sortCol || 'name';
+  state.sortDir = h.sortDir || 'asc';
+  updateSortUI();
+  if (h.search) {
+    // Back (or Forward) to a search: rerun it, reload as many results as
+    // were showing, and highlight the result that was clicked.
+    state.parentId = h.parentId ?? null;
+    document.getElementById('search-input').value = h.search;
+    doSearch(h.search, {history: 'none', revealId: h.lastId, loaded: h.loaded});
+  } else if (h.revealId) {
+    showInFolder(h.parentId ?? null, h.revealId, 'none');
+  } else {
+    navigateTo(h.parentId ?? null, 'none');
   }
 });
 
@@ -135,9 +173,16 @@ function onFilterChange() {
 
 // ── Loading ─────────────────────────────────────────────────
 
-async function loadMore() {
-  if (state.loading || !state.hasMore) return;
-  state.loading = true;
+function loadMore() {
+  const gen = state.gen;
+  if (state.loadingGen === gen) return state.loadingP;   // already fetching this list
+  if (!state.hasMore) return Promise.resolve();
+  state.loadingGen = gen;
+  state.loadingP = fetchPage(gen);
+  return state.loadingP;
+}
+
+async function fetchPage(gen) {
   show('loading', true);
 
   const sort = `sort=${state.sortCol}&dir=${state.sortDir}`;
@@ -153,6 +198,7 @@ async function loadMore() {
 
   try {
     const data = await apiFetch(url);
+    if (gen !== state.gen) return;   // the list was reset meanwhile; drop this stale page
     if (data.entries.length === 0 && state.offset === 0) {
       show('empty', true);
     } else {
@@ -161,8 +207,11 @@ async function loadMore() {
       state.hasMore = data.has_more;
     }
   } finally {
-    state.loading = false;
-    show('loading', false);
+    if (state.loadingGen === gen) {
+      state.loadingGen = null;
+      state.loadingP = null;
+      show('loading', false);
+    }
   }
 }
 
@@ -228,23 +277,37 @@ async function revealEntry(entry) {
   const loc = await apiFetch(`/api/entry/${dbIdx}/${eid}/rank`);
   const parentId = loc.parent_id;  // composite or null
 
+  // Remember which result was clicked and how many were showing, so Back
+  // can restore the search where it was.
+  if (history.state && history.state.search) {
+    history.replaceState({...history.state, lastId: entry.id, loaded: state.offset},
+                         '', location.href);
+  }
+
+  await showInFolder(parentId, entry.id, 'push');
+}
+
+// Open folder parentId and load pages until revealId is shown, highlighted and
+// scrolled to. The history entry records revealId, so Back/Forward or a reload
+// to it highlights the item again. Pages are loaded until the item turns up
+// rather than by rank, because the rank is by name and the list may be sorted
+// by size or date.
+async function showInFolder(parentId, revealId, mode) {
   state.parentId    = parentId;
   state.offset      = 0;
   state.hasMore     = true;
   state.isSearch    = false;
   state.searchQuery = '';
-  state.revealId    = entry.id;
+  state.revealId    = revealId;
   clearList();
+  const gen = state.gen;
   document.getElementById('search-input').value = '';
   await updateBreadcrumb(parentId);
-  const u = parentId ? `?dir=${enc(parentId)}` : '?';
-  history.pushState(histState(), '', u);
-
-  const pagesNeeded = Math.floor(loc.rank / LIMIT) + 1;
-  for (let p = 0; p < pagesNeeded && state.hasMore; p++) {
+  if (mode === 'push') history.pushState({...histState(), revealId}, '', pageUrl());
+  while (state.revealId && state.hasMore && gen === state.gen) {
     await loadMore();
-    if (state.revealId === null) break;
   }
+  if (gen === state.gen) state.revealId = null;
 }
 
 // ── Sort ─────────────────────────────────────────────────────
@@ -348,26 +411,53 @@ document.getElementById('search-input').addEventListener('input', e => {
   const q = e.target.value.trim();
   _searchTimer = setTimeout(() => {
     if (q) doSearch(q);
-    else   navigateTo(state.parentId);
+    else   clearSearch();
   }, 300);
 });
 
-async function doSearch(q) {
+// opts.history: 'auto' (default) pushes an entry when starting a search from
+//   browsing and rewrites it while refining one; 'none' when restoring from history.
+// opts.revealId / opts.loaded: reload up to `loaded` results and highlight revealId.
+async function doSearch(q, opts = {}) {
+  const wasSearch   = state.isSearch;
   state.isSearch    = true;
   state.searchQuery = q;
   state.offset      = 0;
   state.hasMore     = true;
-  state.revealId    = null;
+  state.revealId    = opts.revealId || null;
   clearList();
   const bc = document.getElementById('breadcrumb');
   const filterNote = filtersActive() ? ' <span style="color:#b05000;font-size:.85em">(filters active)</span>' : '';
   bc.innerHTML = `<span class="bc-cur">Search: &ldquo;${esc(q)}&rdquo; &mdash; click to reveal${filterNote}</span>`;
+  if ((opts.history || 'auto') === 'auto') {
+    if (wasSearch) {
+      // Refining: one entry per search, not per keystroke. Keep fromBrowse.
+      const fromBrowse = !!(history.state && history.state.fromBrowse);
+      history.replaceState({...histState(), fromBrowse}, '', pageUrl());
+    } else {
+      history.pushState({...histState(), fromBrowse: true}, '', pageUrl());
+    }
+  }
+  const gen = state.gen;
   await loadMore();
+  while (state.revealId && state.hasMore && gen === state.gen
+         && state.offset < (opts.loaded || 0)) {
+    await loadMore();
+  }
+  if (gen === state.gen) state.revealId = null;
 }
 
 function clearSearch() {
+  clearTimeout(_searchTimer);
   document.getElementById('search-input').value = '';
-  navigateTo(state.parentId);
+  if (!state.isSearch) return;
+  if (history.state && history.state.search && history.state.fromBrowse) {
+    // The entry before this search is the folder it started from: step back
+    // to it rather than adding a duplicate entry.
+    history.back();
+  } else {
+    navigateTo(state.parentId, 'replace');
+  }
 }
 
 // ── Help modal ───────────────────────────────────────────────
@@ -406,6 +496,7 @@ new IntersectionObserver(entries => {
 // ── Utilities ────────────────────────────────────────────────
 
 function clearList() {
+  state.gen++;   // any page still loading belongs to the old list and will be dropped
   document.getElementById('flist').innerHTML = '';
   show('empty', false); show('loading', false);
 }
