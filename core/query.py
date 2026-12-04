@@ -80,6 +80,22 @@ def fts_query(q: str) -> str:
     return ' '.join(f'"{w}"*' for w in words) if words else '""'
 
 
+_HEX_RE = re.compile(r'[0-9a-fA-F]{8,64}')
+
+
+def hash_glob(q: str) -> str | None:
+    """GLOB pattern matching SHA-256 values that start with q, or None.
+
+    Only queries that look like a hash (8–64 hex characters) are matched
+    against the sha256 column. A prefix GLOB is case-sensitive, so it can use
+    idx_sha256; stored digests are lower-case hex.
+    """
+    q = q.strip()
+    if not _HEX_RE.fullmatch(q):
+        return None
+    return q.lower() + '*'
+
+
 def has_fts(conn: sqlite3.Connection) -> bool:
     row = conn.execute("SELECT value FROM meta WHERE key='has_fts'").fetchone()
     return bool(row and row['value'] == '1')

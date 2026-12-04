@@ -19,9 +19,12 @@
 
 Usage:
     python catalogue.py output.db /path/to/scan
+    python catalogue.py output.db /path/to/scan --overwrite
+    python catalogue.py output.db --update [/path/to/scan]
 """
 
 import argparse
+import bisect
 import hashlib
 import os
 import sqlite3
@@ -304,7 +307,7 @@ def prescan(root: Path) -> tuple[int, int]:
                             total += entry.stat(follow_symlinks=False).st_size
                         except OSError:
                             pass
-        except (PermissionError, FileNotFoundError):
+        except OSError:
             pass
     print(f'  Found {count:,} files  ({_fmt_size(total)})\n')
     return count, total
@@ -316,7 +319,7 @@ def update_catalogue(conn, root: Path) -> tuple[int, int, int]:
     """Incrementally update an existing catalogue. Returns (added, updated, removed)."""
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        "SELECT id, parent_id, name, path, is_dir, mtime FROM entries"
+        "SELECT id, parent_id, name, path, is_dir, size, mtime FROM entries"
         " WHERE path NOT LIKE '%!/%'"
     ).fetchall()
     existing: dict[str, dict] = {r['path']: dict(r) for r in rows}
@@ -332,6 +335,19 @@ def update_catalogue(conn, root: Path) -> tuple[int, int, int]:
     seen_paths: set[str] = {str(root)}
     added = updated = 0
     processed = 0
+    unavailable: list[str] = []
+    sorted_paths = sorted(existing)
+
+    def keep_subtree(lpath: str):
+        """Mark lpath and every stored path beneath it as seen, so a folder that
+        can't be read right now keeps its catalogue entries instead of having
+        them deleted as if it were gone."""
+        seen_paths.add(lpath)
+        prefix = lpath + '/'
+        i = bisect.bisect_left(sorted_paths, prefix)
+        while i < len(sorted_paths) and sorted_paths[i].startswith(prefix):
+            seen_paths.add(sorted_paths[i])
+            i += 1
 
     # Update root mtime
     try:
@@ -349,15 +365,22 @@ def update_catalogue(conn, root: Path) -> tuple[int, int, int]:
                     it,
                     key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
                 )
-        except (PermissionError, FileNotFoundError):
-            print(f'  [skip] not available (cloud-only?): {dirpath}', file=sys.stderr)
+        except OSError as exc:
+            print(f'\n  [skip] not available (cloud-only?), keeping its entries:'
+                  f' {dirpath} ({exc.strerror or exc})', file=sys.stderr)
+            unavailable.append(lprefix)
+            keep_subtree(lprefix)
             return
 
         for entry in entries:
             lpath = lprefix + '/' + entry.name
             try:
                 st = entry.stat(follow_symlinks=False)
-            except OSError:
+            except OSError as exc:
+                print(f'\n  [skip] cannot read, keeping its entry: {entry.path}'
+                      f' ({exc.strerror or exc})', file=sys.stderr)
+                unavailable.append(lpath)
+                keep_subtree(lpath)
                 continue
 
             is_dir = entry.is_dir(follow_symlinks=False)
@@ -377,7 +400,7 @@ def update_catalogue(conn, root: Path) -> tuple[int, int, int]:
                         updated += 1
                     walk_update(entry.path, eid, lpath)
                 else:
-                    if ex['mtime'] != new_mtime:
+                    if ex['mtime'] != new_mtime or ex['size'] != st.st_size:
                         sha = _sha256(entry.path)
                         conn.execute(
                             "UPDATE entries SET mtime=?, size=?, sha256=? WHERE id=?",
@@ -403,6 +426,9 @@ def update_catalogue(conn, root: Path) -> tuple[int, int, int]:
 
     walk_update(str(root), root_id, str(root))
     print(f'\r  {processed:,} checked  +{added} added  {updated} updated   ')
+    if unavailable:
+        print(f'  {len(unavailable)} unavailable path(s) skipped; their existing'
+              f' entries were kept unchanged.')
 
     # Delete entries no longer on filesystem
     to_delete = {p: v for p, v in existing.items() if p not in seen_paths}
@@ -457,7 +483,7 @@ def catalogue(conn, root: Path, total_files: int, total_size: int) -> int:
                     it,
                     key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
                 )
-        except (PermissionError, FileNotFoundError):
+        except OSError:
             print(f'  [skip] not available (cloud-only?): {dirpath}', file=sys.stderr)
             return
 
@@ -506,16 +532,26 @@ def _rebuild_fts(conn):
         print(f' skipped (FTS5 unavailable: {exc}).')
 
 
-def main():
+def _remove_db(path: Path):
+    """Delete a catalogue file and any SQLite side files next to it."""
+    for p in (path, *(path.with_name(path.name + s) for s in ('-journal', '-wal', '-shm'))):
+        p.unlink(missing_ok=True)
+
+
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(
         description='File Atlas — catalogue a directory into a SQLite file.',
-        usage='%(prog)s output.db path [--update]',
+        usage='%(prog)s output.db path [--overwrite]\n'
+              '       %(prog)s output.db --update [path]',
     )
     parser.add_argument('output', help='Output .db file path')
     parser.add_argument('path',   nargs='?', help='Directory (or file) to catalogue (omit with --update to reuse stored root)')
-    parser.add_argument('--update', action='store_true',
-                        help='Update an existing catalogue incrementally instead of rebuilding')
-    args = parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--update', action='store_true',
+                      help='Update an existing catalogue incrementally instead of rebuilding')
+    mode.add_argument('--overwrite', action='store_true',
+                      help='Replace the output file if it already exists')
+    args = parser.parse_args(argv)
 
     if not HAS_7Z:
         print('Note: py7zr not installed — .7z archives will be skipped.')
@@ -565,6 +601,14 @@ def main():
     if not root.exists():
         print(f'Error: {root} does not exist.', file=sys.stderr)
         sys.exit(1)
+
+    output = Path(args.output)
+    if output.exists():
+        if not args.overwrite:
+            print(f'Error: {output} already exists. Use --update to refresh it,'
+                  f' or --overwrite to replace it.', file=sys.stderr)
+            sys.exit(1)
+        _remove_db(output)
 
     print(f'Cataloguing : {root}')
     print(f'Output      : {args.output}\n')

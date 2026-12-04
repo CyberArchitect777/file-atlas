@@ -32,7 +32,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from core.archive import is_archive as _is_archive
 from core.format import fmt_size
-from core.query import filter_clause, fts_query, has_fts, order_by
+from core.query import filter_clause, fts_query, has_fts, hash_glob, order_by
 
 _RECENTS_MAX = 10
 
@@ -235,7 +235,7 @@ class App(tk.Tk):
             ]),
             ('Search', [
                 ('Name',        'Partial match, e.g.  report'),
-                ('SHA-256',     'Partial hash, e.g.  a4c8e7'),
+                ('SHA-256',     'Hash or its first 8+ chars, e.g.  a4c8e7f2'),
                 ('Click result','Reveals item in the directory tree'),
             ]),
             ('Filters', [
@@ -597,32 +597,35 @@ class App(tk.Tk):
 
         fts_q = fts_query(q)
         pat = f'%{q}%'
+        hglob = hash_glob(q)
         order = order_by(self._sort_col, self._sort_dir)
         f_sql, f_params = self._filter_clauses()
+        cols = 'id, name, is_dir, size, mtime, path'
 
         all_rows: list[tuple[int, object]] = []
         for db_idx, (_, db) in enumerate(self.dbs):
             rows = None
             if has_fts(db):
+                sql = (f"SELECT {cols} FROM entries"
+                       f" WHERE id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?){f_sql}")
+                params = [fts_q, *f_params]
+                if hglob:
+                    sql += f" UNION SELECT {cols} FROM entries WHERE sha256 GLOB ?{f_sql}"
+                    params += [hglob, *f_params]
                 try:
-                    rows = db.execute(
-                        f"SELECT id, name, is_dir, size, mtime, path FROM entries"
-                        f" WHERE id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?){f_sql}"
-                        f" UNION"
-                        f" SELECT id, name, is_dir, size, mtime, path FROM entries"
-                        f" WHERE sha256 LIKE ?{f_sql}"
-                        f" ORDER BY {order} LIMIT 2000",
-                        (fts_q, *f_params, pat, *f_params),
-                    ).fetchall()
-                except Exception:
+                    rows = db.execute(f"{sql} ORDER BY {order} LIMIT 2000", params).fetchall()
+                except sqlite3.Error:
                     rows = None
 
             if rows is None:
+                if hglob:
+                    where, params = f'(name LIKE ? OR sha256 GLOB ?){f_sql}', [pat, hglob, *f_params]
+                else:
+                    where, params = f'name LIKE ?{f_sql}', [pat, *f_params]
                 rows = db.execute(
-                    f"SELECT id, name, is_dir, size, mtime, path FROM entries"
-                    f" WHERE (name LIKE ? OR sha256 LIKE ?){f_sql}"
+                    f"SELECT {cols} FROM entries WHERE {where}"
                     f" ORDER BY {order} LIMIT 2000",
-                    (pat, pat, *f_params),
+                    params,
                 ).fetchall()
 
             all_rows.extend((db_idx, r) for r in rows)

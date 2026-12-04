@@ -26,10 +26,11 @@ import sqlite3
 import threading
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, abort, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException
 
 from core.format import fmt_size as _fmt_size
-from core.query import filter_clause, fts_query, has_fts, order_by
+from core.query import filter_clause, fts_query, has_fts, hash_glob, order_by
 
 app = Flask(__name__)
 _db_list: list[str] = []   # ordered list of db file paths
@@ -44,18 +45,42 @@ def configure(db_paths: list[str]):
 # ------------------------------------------------------------------ helpers
 
 def _db(idx: int) -> sqlite3.Connection:
-    key = f'c{idx}'
-    if not getattr(_local, key, None):
-        conn = sqlite3.connect(_db_list[idx])
+    """Per-thread connection to catalogue idx; 404 if there is no such catalogue."""
+    if not 0 <= idx < len(_db_list):
+        abort(404, 'unknown catalogue')
+    path = _db_list[idx]
+    conns = getattr(_local, 'conns', None)
+    if conns is None:
+        conns = _local.conns = {}
+    # Keyed by path, so a later configure() with a different list never
+    # reuses a connection to the wrong file.
+    if path not in conns:
+        conn = sqlite3.connect(path)
         conn.row_factory = sqlite3.Row
-        setattr(_local, key, conn)
-    return getattr(_local, key)
+        conns[path] = conn
+    return conns[path]
 
 
 def _parse_cid(cid: str) -> tuple[int, int]:
-    """Parse composite id '0:5' -> (0, 5)."""
-    a, b = cid.split(':', 1)
-    return int(a), int(b)
+    """Parse composite id '0:5' -> (0, 5); 400 if malformed."""
+    try:
+        a, b = cid.split(':', 1)
+        return int(a), int(b)
+    except ValueError:
+        abort(400, f'malformed id: {cid!r}')
+
+
+def _int_arg(name: str, default: int, lo: int, hi: int | None = None) -> int:
+    """Integer query arg clamped to [lo, hi]; 400 if it isn't an integer."""
+    raw = request.args.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        v = int(raw)
+    except ValueError:
+        abort(400, f'{name} must be an integer')
+    v = max(lo, v)
+    return min(hi, v) if hi is not None else v
 
 
 def _make_cid(db_idx: int, eid: int) -> str:
@@ -92,6 +117,14 @@ def _row(r, db_idx: int, search: bool = False) -> dict:
 
 # ------------------------------------------------------------------ API
 
+@app.errorhandler(HTTPException)
+def _http_error(e: HTTPException):
+    """JSON errors for the API; Flask's default HTML pages elsewhere."""
+    if request.path.startswith('/api/'):
+        return jsonify({'error': e.description}), e.code
+    return e
+
+
 @app.route('/api/databases')
 def api_databases():
     result = []
@@ -114,8 +147,8 @@ def api_databases():
 @app.route('/api/entries')
 def api_entries():
     pid    = request.args.get('parent_id', '').strip()
-    offset = max(0,   int(request.args.get('offset', 0)))
-    limit  = min(200, max(1, int(request.args.get('limit', 100))))
+    offset = _int_arg('offset', 0, 0)
+    limit  = _int_arg('limit', 100, 1, 200)
     sort   = request.args.get('sort', 'name')
     dirn   = request.args.get('dir',  'asc')
     order  = order_by(sort, dirn)
@@ -193,8 +226,8 @@ def api_entry_rank(db_idx: int, eid: int):
 @app.route('/api/search')
 def api_search():
     q      = request.args.get('q', '').strip()
-    offset = max(0,   int(request.args.get('offset', 0)))
-    limit  = min(200, max(1, int(request.args.get('limit', 100))))
+    offset = _int_arg('offset', 0, 0)
+    limit  = _int_arg('limit', 100, 1, 200)
     sort   = request.args.get('sort', 'name')
     dirn   = request.args.get('dir',  'asc')
     order  = order_by(sort, dirn)
@@ -202,35 +235,39 @@ def api_search():
     if not q and not f_params:
         return jsonify({'entries': [], 'has_more': False})
 
-    pat = f'%{q}%' if q else '%'
+    # Every catalogue must contribute its own top (offset + limit + 1) rows:
+    # that is enough to fill this page of the merged list and to tell
+    # whether another page exists.
+    cap = offset + limit + 1
+    hglob = hash_glob(q) if q else None
+    cols = 'id, name, is_dir, size, mtime, path, parent_id'
     all_entries: list[dict] = []
 
     for db_idx in range(len(_db_list)):
         db = _db(db_idx)
         rows = None
         if q and has_fts(db):
+            sql = (f"SELECT {cols} FROM entries"
+                   f" WHERE id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?){f_sql}")
+            params = [fts_query(q), *f_params]
+            if hglob:
+                sql += f" UNION SELECT {cols} FROM entries WHERE sha256 GLOB ?{f_sql}"
+                params += [hglob, *f_params]
             try:
-                fts_q = fts_query(q)
-                rows = db.execute(
-                    f"SELECT e.id, e.name, e.is_dir, e.size, e.mtime, e.path, e.parent_id"
-                    f" FROM entries e"
-                    f" WHERE e.id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?){f_sql}"
-                    f" UNION"
-                    f" SELECT e.id, e.name, e.is_dir, e.size, e.mtime, e.path, e.parent_id"
-                    f" FROM entries e WHERE e.sha256 LIKE ?{f_sql}"
-                    f" ORDER BY {order} LIMIT {limit}",
-                    (fts_q, *f_params, pat, *f_params),
-                ).fetchall()
-            except Exception:
+                rows = db.execute(f"{sql} ORDER BY {order} LIMIT ?",
+                                  (*params, cap)).fetchall()
+            except sqlite3.Error:
                 rows = None
         if rows is None:
-            where = f'(name LIKE ? OR sha256 LIKE ?){f_sql}' if q else f'1=1{f_sql}'
-            base_params = (pat, pat, *f_params) if q else f_params
+            if q and hglob:
+                where, params = f'(name LIKE ? OR sha256 GLOB ?){f_sql}', [f'%{q}%', hglob, *f_params]
+            elif q:
+                where, params = f'name LIKE ?{f_sql}', [f'%{q}%', *f_params]
+            else:
+                where, params = f'1=1{f_sql}', list(f_params)
             rows = db.execute(
-                f"SELECT id, name, is_dir, size, mtime, path, parent_id FROM entries"
-                f" WHERE {where}"
-                f" ORDER BY {order} LIMIT {limit}",
-                base_params,
+                f"SELECT {cols} FROM entries WHERE {where} ORDER BY {order} LIMIT ?",
+                (*params, cap),
             ).fetchall()
         all_entries.extend(_row(r, db_idx, search=True) for r in rows)
 

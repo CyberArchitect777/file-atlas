@@ -28,13 +28,19 @@ python catalogue.py output.db /path/to/scan
 
 This walks the source recursively, recording name, path, size, modification time and a SHA-256 hash for every file, then builds a full-text search index over the names.
 
+If `output.db` already exists the cataloguer stops rather than mixing two scans in one file. Use `--update` to refresh it, or `--overwrite` to delete it and build a new one:
+
+```
+python catalogue.py output.db /path/to/scan --overwrite
+```
+
 ```
 python catalogue.py output.db --update
 ```
 
-`--update` refreshes an existing catalogue incrementally instead of rebuilding it from scratch: only entries whose modification time has changed are re-hashed, new files are added, and files that have disappeared are removed. The scan root is remembered inside the catalogue, so the path can be omitted; pass one to override it.
+`--update` refreshes an existing catalogue incrementally instead of rebuilding it from scratch: only files whose modification time or size has changed are re-hashed, new files are added, and files that have disappeared are removed. The scan root is remembered inside the catalogue, so the path can be omitted; pass one to override it.
 
-Directories that cannot be read — typically cloud-backed folders whose contents are not present locally — are reported and skipped rather than aborting the scan. Pressing Ctrl+C at any point commits what has been catalogued so far.
+Directories that cannot be read — typically cloud-backed folders whose contents are not present locally, or a mount that has dropped out — are reported and skipped rather than aborting the scan. During `--update`, anything already catalogued inside such a folder is kept exactly as it was, rather than being treated as deleted; it is refreshed the next time the folder can be read. Pressing Ctrl+C at any point commits what has been catalogued so far.
 
 ### 2. Web viewer (primary)
 
@@ -63,11 +69,20 @@ Keyboard shortcuts: `/` focuses the search box, `Escape` clears the search, `Bac
 Both viewers read the same catalogue format and share the same query engine, so the following work identically in each:
 
 - **Multiple catalogues at once.** Any number of `.db` files can be loaded together. Their roots appear side by side and searches run across all of them, which makes it practical to keep one catalogue per drive and still search the whole collection in one go.
-- **Search by name or by SHA-256.** Paste a hash into the search box to locate every copy of that exact file across every loaded catalogue — a quick way to find duplicates or confirm a backup really holds what you think it does. Name searches use the SQLite FTS5 index where available and fall back to a plain substring match otherwise.
+- **Search by name or by SHA-256.** Paste a hash (or at least its first 8 characters) into the search box to locate every copy of that exact file across every loaded catalogue — a quick way to find duplicates or confirm a backup really holds what you think it does. Name searches use the SQLite FTS5 index where available and fall back to a plain substring match otherwise.
 - **Filters.** Minimum and maximum file size (`100KB`, `5MB`, `1GB`), a list of extensions, and a modified-date range.
 - **Sorting** by name, size or modification time, with directories kept first.
 - **Archive contents are browsable inline.** Files inside a catalogued archive appear as an ordinary subtree beneath it.
 - **Full detail for any entry**, including its original full path and SHA-256.
+
+## Development
+
+Install the development requirements, then run the test suite from the project root:
+
+```
+pip install -r requirements-dev.txt
+python -m pytest
+```
 
 ## Technical
 
@@ -81,6 +96,7 @@ The code is organised as a shared core with three front ends:
 - `cataloguer/` — the scanner and incremental updater, launched by `catalogue.py`.
 - `viewer_web/` — the Flask application, its JSON API and front end, launched by `viewer_web.py`.
 - `viewer_tk/` — the Tkinter application, launched by `viewer_tk.py`.
+- `tests/` — the pytest suite.
 
 ### Archive support
 
